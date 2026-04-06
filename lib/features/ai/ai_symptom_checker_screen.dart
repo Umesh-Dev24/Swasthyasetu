@@ -1,15 +1,19 @@
 /// AiSymptomCheckerScreen — multilingual AI symptom analysis with voice input.
 ///
-/// Supports: English (en_IN), हिंदी (hi_IN), తెలుగు (te_IN)
-/// Voice: speech_to_text package
-/// AI:    GeminiService → gemini-1.5-flash
+/// Voice: Groq Whisper (auto-detects Telugu / Hindi / English — no device
+///        language packs needed, works on emulators too).
+/// AI:    GeminiService → Groq LLaMA 3.3 70B
 library;
 
 import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
-import 'package:speech_to_text/speech_to_text.dart';
+import 'package:record/record.dart';
+
 import '../../core/router/app_router.dart';
 import '../../core/theme/app_colors.dart';
 import '../../core/theme/app_gradients.dart';
@@ -21,14 +25,13 @@ import '../services/gemini_service.dart';
 // ── Language config ────────────────────────────────────────────────────────────
 
 class _LangConfig {
-  const _LangConfig(
-      {required this.code,
-      required this.label,
-      required this.localeId,
-      required this.hint});
+  const _LangConfig({
+    required this.code,
+    required this.label,
+    required this.hint,
+  });
   final String code;
   final String label;
-  final String localeId;
   final String hint;
 }
 
@@ -36,19 +39,16 @@ const _languages = [
   _LangConfig(
     code: 'EN',
     label: 'English',
-    localeId: 'en_IN',
     hint: 'e.g. I have fever and headache since 2 days...',
   ),
   _LangConfig(
     code: 'हिंदी',
     label: 'Hindi',
-    localeId: 'hi_IN',
     hint: 'जैसे: मुझे 2 दिन से बुखार और सिरदर्द है...',
   ),
   _LangConfig(
     code: 'తెలుగు',
     label: 'Telugu',
-    localeId: 'te_IN',
     hint: 'ఉదా: నాకు 2 రోజులుగా జ్వరం మరియు తలనొప్పి ఉంది...',
   ),
 ];
@@ -59,8 +59,7 @@ class AiSymptomCheckerScreen extends StatefulWidget {
   const AiSymptomCheckerScreen({super.key});
 
   @override
-  State<AiSymptomCheckerScreen> createState() =>
-      _AiSymptomCheckerScreenState();
+  State<AiSymptomCheckerScreen> createState() => _AiSymptomCheckerScreenState();
 }
 
 class _AiSymptomCheckerScreenState extends State<AiSymptomCheckerScreen>
@@ -71,10 +70,11 @@ class _AiSymptomCheckerScreenState extends State<AiSymptomCheckerScreen>
   late AnimationController _micPulseCtrl;
   late Animation<double> _micPulse;
 
-  // ── Speech ─────────────────────────────────────────────────────────────────
-  final _speech = SpeechToText();
-  bool _speechAvailable = false;
-  bool _isListening = false;
+  // ── Recorder (Groq Whisper) ────────────────────────────────────────────────
+  final _recorder = AudioRecorder();
+  bool _isRecording = false;
+  bool _isTranscribing = false;
+  String? _recordingPath;
 
   // ── State ──────────────────────────────────────────────────────────────────
   int _langIndex = 0;
@@ -83,8 +83,8 @@ class _AiSymptomCheckerScreenState extends State<AiSymptomCheckerScreen>
   String? _errorMessage;
 
   _LangConfig get _lang => _languages[_langIndex];
-
   bool get _canAnalyse => _textController.text.trim().isNotEmpty;
+  bool get _micBusy => _isRecording || _isTranscribing;
 
   @override
   void initState() {
@@ -96,7 +96,6 @@ class _AiSymptomCheckerScreenState extends State<AiSymptomCheckerScreen>
     _micPulse = Tween<double>(begin: 0.6, end: 1.0).animate(
       CurvedAnimation(parent: _micPulseCtrl, curve: Curves.easeInOut),
     );
-    _initSpeech();
   }
 
   @override
@@ -104,84 +103,149 @@ class _AiSymptomCheckerScreenState extends State<AiSymptomCheckerScreen>
     _textController.dispose();
     _scrollController.dispose();
     _micPulseCtrl.dispose();
-    _speech.stop();
+    _recorder.dispose();
     super.dispose();
   }
 
-  // ── Speech init ────────────────────────────────────────────────────────────
-  Future<void> _initSpeech() async {
-    // Android requires RECORD_AUDIO runtime permission BEFORE initialize()
-    final micStatus = await Permission.microphone.request();
-    debugPrint('[STT] microphone permission: $micStatus');
+  // ── Mic: record → Groq Whisper → text ─────────────────────────────────────
 
-    if (micStatus != PermissionStatus.granted) {
-      debugPrint('[STT] mic permission denied — voice disabled');
-      if (mounted) setState(() => _speechAvailable = false);
-      return;
+  Future<void> _toggleMic() async {
+    if (_isTranscribing) return; // don't interrupt transcription
+
+    if (_isRecording) {
+      await _stopAndTranscribe();
+    } else {
+      await _startRecording();
     }
-
-    _speechAvailable = await _speech.initialize(
-      onStatus: (status) {
-        debugPrint('[STT] status: $status');
-        if (status == 'done' || status == 'notListening') {
-          if (mounted) setState(() => _isListening = false);
-        }
-      },
-      onError: (error) {
-        debugPrint('[STT] error: $error');
-        if (mounted) setState(() => _isListening = false);
-      },
-    );
-    debugPrint('[STT] initialized: $_speechAvailable');
-    if (mounted) setState(() {});
   }
 
-  // ── Toggle mic ─────────────────────────────────────────────────────────────
-  Future<void> _toggleMic() async {
-    if (!_speechAvailable) {
+  Future<void> _startRecording() async {
+    // Request microphone permission
+    final status = await Permission.microphone.request();
+    if (status != PermissionStatus.granted) {
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Speech recognition not available on this device'),
+          content: Text(
+              'Microphone permission denied. Please enable it in Settings.'),
           behavior: SnackBarBehavior.floating,
         ),
       );
       return;
     }
 
-    if (_isListening) {
-      await _speech.stop();
-      setState(() => _isListening = false);
-      return;
+    // Temp file path for the recording
+    final dir = await getTemporaryDirectory();
+    _recordingPath =
+        '${dir.path}/symptom_${DateTime.now().millisecondsSinceEpoch}.m4a';
+
+    try {
+      await _recorder.start(
+        const RecordConfig(
+          encoder: AudioEncoder.aacLc,
+          sampleRate: 16000,
+          numChannels: 1,
+          bitRate: 32000,
+        ),
+        path: _recordingPath!,
+      );
+      if (mounted) setState(() => _isRecording = true);
+    } catch (e) {
+      debugPrint('[Recorder] start error: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Could not start recording: $e'),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
     }
+  }
 
-    setState(() => _isListening = true);
+  Future<void> _stopAndTranscribe() async {
+    setState(() {
+      _isRecording = false;
+      _isTranscribing = true;
+    });
 
-    await _speech.listen(
-      onResult: (result) {
-        debugPrint('[STT] words: ${result.recognizedWords} final=${result.finalResult}');
+    try {
+      final path = await _recorder.stop();
+      if (path == null) {
+        setState(() => _isTranscribing = false);
+        return;
+      }
+
+      final file = File(path);
+      if (!file.existsSync()) {
+        setState(() => _isTranscribing = false);
+        return;
+      }
+
+      final bytes = await file.readAsBytes();
+      debugPrint('[Recorder] recorded ${bytes.length} bytes → sending to Whisper');
+
+      // Minimum sanity: Groq rejects very short clips (< ~0.5s)
+      if (bytes.length < 4096) {
         if (mounted) {
-          setState(() {
-            _textController.text = result.recognizedWords;
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Recording too short — please speak for at least 1 second'),
+              behavior: SnackBarBehavior.floating,
+            ),
+          );
+        }
+        setState(() => _isTranscribing = false);
+        return;
+      }
+
+      final transcribed =
+          await GeminiService.instance.transcribeAudio(bytes);
+
+      if (mounted) {
+        setState(() {
+          _isTranscribing = false;
+          if (transcribed.isNotEmpty) {
+            // Append to existing text (user may have typed something already)
+            final existing = _textController.text.trim();
+            _textController.text =
+                existing.isEmpty ? transcribed : '$existing $transcribed';
             _textController.selection = TextSelection.fromPosition(
               TextPosition(offset: _textController.text.length),
             );
-          });
-        }
-      },
-      localeId: _lang.localeId,
-      listenFor: const Duration(seconds: 30),
-      pauseFor: const Duration(seconds: 4),
-      listenOptions: SpeechListenOptions(partialResults: true), // real-time words
-    );
+          }
+        });
+      }
+
+      // Clean up temp file
+      try {
+        await file.delete();
+      } catch (_) {}
+    } catch (e) {
+      debugPrint('[Whisper] transcription error: $e');
+      if (mounted) {
+        setState(() => _isTranscribing = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Could not transcribe: ${e.toString().replaceAll('Exception: ', '')}',
+            ),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+    }
   }
 
   // ── Analyse ────────────────────────────────────────────────────────────────
+
   Future<void> _analyse() async {
     if (!_canAnalyse) return;
 
-    if (_isListening) {
-      await _speech.stop();
-      setState(() => _isListening = false);
+    // Stop recording if still active
+    if (_isRecording) {
+      await _recorder.stop();
+      setState(() => _isRecording = false);
     }
 
     setState(() {
@@ -194,8 +258,12 @@ class _AiSymptomCheckerScreenState extends State<AiSymptomCheckerScreen>
     _scrollToBottom();
 
     try {
-      final res = await GeminiService.instance
-          .analyzeSymptoms(_textController.text.trim());
+      final lang =
+          [Language.english, Language.hindi, Language.telugu][_langIndex];
+      final res = await GeminiService.instance.analyzeSymptoms(
+        _textController.text.trim(),
+        language: lang,
+      );
       if (mounted) {
         setState(() {
           _isLoading = false;
@@ -210,7 +278,8 @@ class _AiSymptomCheckerScreenState extends State<AiSymptomCheckerScreen>
         setState(() {
           _isLoading = false;
           _errorMessage =
-              'Analysis failed: ${e.toString().replaceAll('Exception: ', '')}. Check internet connection and try again.';
+              'Analysis failed: ${e.toString().replaceAll('Exception: ', '')}. '
+              'Check internet connection and try again.';
         });
       }
     }
@@ -227,16 +296,20 @@ class _AiSymptomCheckerScreenState extends State<AiSymptomCheckerScreen>
   }
 
   void _reset() {
+    if (_isRecording) {
+      _recorder.stop();
+    }
     setState(() {
       _textController.clear();
       _result = null;
       _errorMessage = null;
-      _isListening = false;
+      _isRecording = false;
+      _isTranscribing = false;
     });
-    _speech.stop();
   }
 
   // ── Build ──────────────────────────────────────────────────────────────────
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -246,8 +319,9 @@ class _AiSymptomCheckerScreenState extends State<AiSymptomCheckerScreen>
         elevation: 0,
         scrolledUnderElevation: 0,
         leading: IconButton(
-          icon: const Icon(Icons.arrow_back_rounded, color: AppColors.onSurface),
-          onPressed: () => Navigator.of(context).maybePop(),
+          icon:
+              const Icon(Icons.arrow_back_rounded, color: AppColors.onSurface),
+          onPressed: () => context.pop(),
         ),
         actions: _result != null
             ? [
@@ -262,7 +336,7 @@ class _AiSymptomCheckerScreenState extends State<AiSymptomCheckerScreen>
       ),
       body: Column(
         children: [
-          // ── Scrollable content ───────────────────────────────────────────
+          // ── Scrollable content ─────────────────────────────────────────
           Expanded(
             child: SingleChildScrollView(
               controller: _scrollController,
@@ -270,30 +344,23 @@ class _AiSymptomCheckerScreenState extends State<AiSymptomCheckerScreen>
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  // ── Hero heading ──────────────────────────────────────────
                   _GradientHeading(),
                   const SizedBox(height: 6),
                   Text(
-                    'Describe in English, हिंदी, or తెలుగు',
+                    'Speak or type in English, हिंदी or తెలుగు',
                     style: AppTypography.bodySmall
                         .copyWith(color: AppColors.secondary),
                   ),
                   const SizedBox(height: 24),
 
-                  // ── Language selector ──────────────────────────────────────
+                  // ── Language selector ────────────────────────────────────
                   Row(
                     children: List.generate(_languages.length, (i) {
                       final active = i == _langIndex;
                       return Padding(
                         padding: EdgeInsets.only(right: i < 2 ? 8 : 0),
                         child: GestureDetector(
-                          onTap: () {
-                            setState(() => _langIndex = i);
-                            if (_isListening) {
-                              _speech.stop();
-                              setState(() => _isListening = false);
-                            }
-                          },
+                          onTap: () => setState(() => _langIndex = i),
                           child: AnimatedContainer(
                             duration: const Duration(milliseconds: 200),
                             padding: const EdgeInsets.symmetric(
@@ -313,8 +380,9 @@ class _AiSymptomCheckerScreenState extends State<AiSymptomCheckerScreen>
                             child: Text(
                               _languages[i].code,
                               style: AppTypography.labelMedium.copyWith(
-                                color:
-                                    active ? AppColors.white : AppColors.onSurface,
+                                color: active
+                                    ? AppColors.white
+                                    : AppColors.onSurface,
                                 fontWeight: active
                                     ? FontWeight.w700
                                     : FontWeight.w500,
@@ -327,46 +395,47 @@ class _AiSymptomCheckerScreenState extends State<AiSymptomCheckerScreen>
                   ),
                   const SizedBox(height: 16),
 
-                  // ── Input card with mic ────────────────────────────────────
+                  // ── Input card with mic ──────────────────────────────────
                   _InputCard(
                     controller: _textController,
                     hint: _lang.hint,
-                    isListening: _isListening,
-                    speechAvailable: _speechAvailable,
+                    isRecording: _isRecording,
+                    isTranscribing: _isTranscribing,
                     micPulse: _micPulse,
-                    onMicTap: _toggleMic,
+                    onMicTap: _micBusy && !_isRecording ? null : _toggleMic,
                     onChanged: (_) => setState(() {}),
                   ),
                   const SizedBox(height: 16),
 
-                  // ── Analyse button ─────────────────────────────────────────
+                  // ── Analyse button ───────────────────────────────────────
                   GradientButton(
                     label: _isLoading ? 'Analysing…' : 'Check Symptoms',
                     icon: _isLoading ? null : Icons.search_rounded,
                     isLoading: _isLoading,
-                    onPressed:
-                        _canAnalyse && !_isLoading ? _analyse : null,
+                    onPressed: _canAnalyse && !_isLoading && !_micBusy
+                        ? _analyse
+                        : null,
                   ),
 
-                  // ── Error ──────────────────────────────────────────────────
+                  // ── Error ────────────────────────────────────────────────
                   if (_errorMessage != null) ...[
                     const SizedBox(height: 16),
                     _ErrorBanner(message: _errorMessage!, onRetry: _analyse),
                   ],
 
-                  // ── Loading shimmer ────────────────────────────────────────
+                  // ── Loading shimmer ──────────────────────────────────────
                   if (_isLoading) ...[
                     const SizedBox(height: 28),
                     _LoadingBento(),
                   ],
 
-                  // ── Bento results ──────────────────────────────────────────
+                  // ── Bento results ────────────────────────────────────────
                   if (_result != null) ...[
                     const SizedBox(height: 28),
                     _BentoResults(result: _result!),
                   ],
 
-                  // ── How it works (idle state) ──────────────────────────────
+                  // ── How it works (idle state) ────────────────────────────
                   if (!_isLoading && _result == null && _errorMessage == null) ...[
                     const SizedBox(height: 28),
                     _HowItWorksCard(),
@@ -376,7 +445,7 @@ class _AiSymptomCheckerScreenState extends State<AiSymptomCheckerScreen>
             ),
           ),
 
-          // ── Sticky "Consult Doctor" CTA (shown after result) ─────────────
+          // ── Sticky "Consult Doctor" CTA ──────────────────────────────────
           if (_result != null)
             _StickyConsultButton(onTap: () {
               context.push(AppRoutes.videoConsultation);
@@ -397,12 +466,11 @@ class _GradientHeading extends StatelessWidget {
       children: [
         Text("What's", style: AppTypography.headlineMedium),
         ShaderMask(
-          shaderCallback: (bounds) =>
-              AppGradients.primary.createShader(bounds),
+          shaderCallback: (bounds) => AppGradients.primary.createShader(bounds),
           child: Text(
             'bothering you?',
             style: AppTypography.headlineMedium.copyWith(
-              color: Colors.white, // overridden by shader
+              color: Colors.white,
               fontWeight: FontWeight.w800,
             ),
           ),
@@ -418,8 +486,8 @@ class _InputCard extends StatelessWidget {
   const _InputCard({
     required this.controller,
     required this.hint,
-    required this.isListening,
-    required this.speechAvailable,
+    required this.isRecording,
+    required this.isTranscribing,
     required this.micPulse,
     required this.onMicTap,
     required this.onChanged,
@@ -427,10 +495,10 @@ class _InputCard extends StatelessWidget {
 
   final TextEditingController controller;
   final String hint;
-  final bool isListening;
-  final bool speechAvailable;
+  final bool isRecording;
+  final bool isTranscribing;
   final Animation<double> micPulse;
-  final VoidCallback onMicTap;
+  final VoidCallback? onMicTap;
   final ValueChanged<String> onChanged;
 
   @override
@@ -445,24 +513,32 @@ class _InputCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Live indicator when listening
-          if (isListening)
+          // Status indicator
+          if (isRecording || isTranscribing)
             Padding(
               padding: const EdgeInsets.only(bottom: 8),
               child: Row(
                 children: [
-                  Container(
-                    width: 8,
-                    height: 8,
-                    decoration: const BoxDecoration(
-                      color: AppColors.primary,
-                      shape: BoxShape.circle,
+                  if (isRecording)
+                    _PulsingDot()
+                  else
+                    const SizedBox(
+                      width: 12,
+                      height: 12,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        valueColor:
+                            AlwaysStoppedAnimation(AppColors.primary),
+                      ),
                     ),
-                  ),
                   const SizedBox(width: 6),
-                  Text('Listening…',
-                      style: AppTypography.labelSmall
-                          .copyWith(color: AppColors.primary)),
+                  Text(
+                    isRecording
+                        ? 'Recording… tap mic to stop'
+                        : 'Transcribing with Groq Whisper…',
+                    style: AppTypography.labelSmall
+                        .copyWith(color: AppColors.primary),
+                  ),
                 ],
               ),
             ),
@@ -489,18 +565,18 @@ class _InputCard extends StatelessWidget {
 
           const SizedBox(height: 8),
 
-          // Bottom row: char count + mic
+          // Bottom row: word count + mic
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Text(
                 controller.text.isEmpty
                     ? 'Speak or type your symptoms'
-                    : '${controller.text.trim().split(' ').length} word${controller.text.trim().split(' ').length == 1 ? '' : 's'}',
+                    : '${controller.text.trim().split(RegExp(r'\s+')).where((w) => w.isNotEmpty).length} word${controller.text.trim().split(RegExp(r'\s+')).where((w) => w.isNotEmpty).length == 1 ? '' : 's'}',
                 style: AppTypography.labelSmall
                     .copyWith(color: AppColors.secondary),
               ),
-              // Mic button with animated glow
+              // Mic button
               AnimatedBuilder(
                 animation: micPulse,
                 builder: (context, _) {
@@ -510,13 +586,12 @@ class _InputCard extends StatelessWidget {
                       width: 48,
                       height: 48,
                       decoration: BoxDecoration(
-                        gradient:
-                            isListening ? AppGradients.primary : null,
-                        color: isListening
+                        gradient: isRecording ? AppGradients.primary : null,
+                        color: isRecording
                             ? null
                             : AppColors.surfaceContainer,
                         shape: BoxShape.circle,
-                        boxShadow: isListening
+                        boxShadow: isRecording
                             ? [
                                 BoxShadow(
                                   color: AppColors.primary.withAlpha(
@@ -527,17 +602,27 @@ class _InputCard extends StatelessWidget {
                               ]
                             : [],
                       ),
-                      child: Icon(
-                        isListening
-                            ? Icons.mic_rounded
-                            : Icons.mic_none_rounded,
-                        color: isListening
-                            ? AppColors.white
-                            : speechAvailable
-                                ? AppColors.primary
-                                : AppColors.secondary,
-                        size: 22,
-                      ),
+                      child: isTranscribing
+                          ? const Center(
+                              child: SizedBox(
+                                width: 20,
+                                height: 20,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  valueColor: AlwaysStoppedAnimation(
+                                      AppColors.primary),
+                                ),
+                              ),
+                            )
+                          : Icon(
+                              isRecording
+                                  ? Icons.stop_rounded
+                                  : Icons.mic_none_rounded,
+                              color: isRecording
+                                  ? AppColors.white
+                                  : AppColors.primary,
+                              size: 22,
+                            ),
                     ),
                   );
                 },
@@ -545,6 +630,47 @@ class _InputCard extends StatelessWidget {
             ],
           ),
         ],
+      ),
+    );
+  }
+}
+
+// ── Pulsing red dot (recording indicator) ─────────────────────────────────────
+
+class _PulsingDot extends StatefulWidget {
+  @override
+  State<_PulsingDot> createState() => _PulsingDotState();
+}
+
+class _PulsingDotState extends State<_PulsingDot>
+    with SingleTickerProviderStateMixin {
+  late AnimationController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl =
+        AnimationController(vsync: this, duration: const Duration(milliseconds: 700))
+          ..repeat(reverse: true);
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _ctrl,
+      builder: (_, __) => Container(
+        width: 10,
+        height: 10,
+        decoration: BoxDecoration(
+          color: AppColors.error.withAlpha((_ctrl.value * 255).round()),
+          shape: BoxShape.circle,
+        ),
       ),
     );
   }
@@ -601,17 +727,16 @@ class _LoadingBentoState extends State<_LoadingBento>
             ],
           ),
           const SizedBox(height: 16),
-          // Skeleton cards
           _SkeletonCard(height: 80, opacity: _shimmer.value),
           const SizedBox(height: 10),
           Row(children: [
             Expanded(
-                child:
-                    _SkeletonCard(height: 100, opacity: _shimmer.value * 0.8)),
+                child: _SkeletonCard(
+                    height: 100, opacity: _shimmer.value * 0.8)),
             const SizedBox(width: 10),
             Expanded(
-                child:
-                    _SkeletonCard(height: 100, opacity: _shimmer.value * 0.6)),
+                child: _SkeletonCard(
+                    height: 100, opacity: _shimmer.value * 0.6)),
           ]),
           const SizedBox(height: 10),
           _SkeletonCard(height: 60, opacity: _shimmer.value * 0.7),
@@ -648,25 +773,26 @@ class _BentoResults extends StatelessWidget {
   final SymptomAnalysisResult result;
 
   Color get _severityBg => switch (result.severity) {
-        'high' => AppColors.error.withAlpha(20),
+        'high' || 'critical' => AppColors.error.withAlpha(20),
         'moderate' => const Color(0xFFFFF8E1),
         _ => AppColors.tertiary.withAlpha(15),
       };
 
   Color get _severityColor => switch (result.severity) {
-        'high' => AppColors.error,
+        'high' || 'critical' => AppColors.error,
         'moderate' => const Color(0xFFF59E0B),
         _ => AppColors.tertiary,
       };
 
   String get _severityLabel => switch (result.severity) {
+        'critical' => 'Critical — Emergency',
         'high' => 'High — Urgent',
         'moderate' => 'Moderate',
         _ => 'Mild',
       };
 
   IconData get _severityIcon => switch (result.severity) {
-        'high' => Icons.warning_rounded,
+        'critical' || 'high' => Icons.warning_rounded,
         'moderate' => Icons.info_rounded,
         _ => Icons.check_circle_rounded,
       };
@@ -693,7 +819,7 @@ class _BentoResults extends StatelessWidget {
                   const Icon(Icons.auto_awesome_rounded,
                       color: Colors.white, size: 11),
                   const SizedBox(width: 4),
-                  Text('Gemini AI',
+                  Text('Groq AI',
                       style: AppTypography.labelSmall
                           .copyWith(color: Colors.white)),
                 ],
@@ -703,7 +829,7 @@ class _BentoResults extends StatelessWidget {
         ),
         const SizedBox(height: 14),
 
-        // ── Condition card (full width, left gradient bar) ────────────────
+        // Condition card
         Container(
           decoration: BoxDecoration(
             color: Colors.white,
@@ -715,12 +841,10 @@ class _BentoResults extends StatelessWidget {
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                // Left accent bar
                 Container(
                   width: 5,
-                  decoration: const BoxDecoration(
-                    gradient: AppGradients.primary,
-                  ),
+                  decoration:
+                      const BoxDecoration(gradient: AppGradients.primary),
                 ),
                 Expanded(
                   child: Padding(
@@ -741,7 +865,8 @@ class _BentoResults extends StatelessWidget {
                         const SizedBox(height: 6),
                         Text(
                           result.summary,
-                          style: AppTypography.bodySmall.copyWith(height: 1.5),
+                          style:
+                              AppTypography.bodySmall.copyWith(height: 1.5),
                           maxLines: 3,
                           overflow: TextOverflow.ellipsis,
                         ),
@@ -765,10 +890,9 @@ class _BentoResults extends StatelessWidget {
         ),
         const SizedBox(height: 10),
 
-        // ── Severity + Action row ─────────────────────────────────────────
+        // Severity + Action row
         Row(
           children: [
-            // Severity card
             Expanded(
               child: Container(
                 padding: const EdgeInsets.all(16),
@@ -794,7 +918,6 @@ class _BentoResults extends StatelessWidget {
               ),
             ),
             const SizedBox(width: 10),
-            // Action card
             Expanded(
               child: Container(
                 padding: const EdgeInsets.all(16),
@@ -814,9 +937,9 @@ class _BentoResults extends StatelessWidget {
                             color: AppColors.tertiary.withAlpha(180))),
                     const SizedBox(height: 2),
                     Text(
-                      result.severity == 'high'
+                      result.urgency == 'emergency'
                           ? 'Emergency Care'
-                          : result.severity == 'moderate'
+                          : result.urgency == 'urgent-care'
                               ? 'Consult Doctor'
                               : 'Home Care',
                       style: AppTypography.titleSmall
@@ -830,7 +953,7 @@ class _BentoResults extends StatelessWidget {
         ),
         const SizedBox(height: 10),
 
-        // ── Recommendation card (full width) ──────────────────────────────
+        // Recommendation card
         Container(
           padding: const EdgeInsets.all(18),
           decoration: BoxDecoration(
@@ -856,12 +979,33 @@ class _BentoResults extends StatelessWidget {
                 result.recommendation,
                 style: AppTypography.bodyMedium.copyWith(height: 1.6),
               ),
+              if (result.firstAidTips.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                ...result.firstAidTips.map(
+                  (tip) => Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Icon(Icons.circle,
+                            size: 6,
+                            color: AppColors.primary),
+                        const SizedBox(width: 8),
+                        Expanded(
+                            child: Text(tip,
+                                style: AppTypography.bodySmall
+                                    .copyWith(height: 1.5))),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
             ],
           ),
         ),
         const SizedBox(height: 10),
 
-        // ── Disclaimer ────────────────────────────────────────────────────
+        // Disclaimer
         Container(
           padding: const EdgeInsets.all(14),
           decoration: BoxDecoration(
@@ -939,8 +1083,7 @@ class _ErrorBanner extends StatelessWidget {
           const Icon(Icons.error_outline_rounded,
               color: AppColors.error, size: 20),
           const SizedBox(width: 10),
-          Expanded(
-              child: Text(message, style: AppTypography.bodySmall)),
+          Expanded(child: Text(message, style: AppTypography.bodySmall)),
           TextButton(
             onPressed: onRetry,
             child: Text('Retry',
@@ -953,16 +1096,28 @@ class _ErrorBanner extends StatelessWidget {
   }
 }
 
-// ── How it works card ─────────────────────────────────────────────────────────
+// ── How it works card ──────────────────────────────────────────────────────────
 
 class _HowItWorksCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     const steps = [
-      (icon: Icons.mic_rounded, text: 'Speak or type your symptoms in your language'),
-      (icon: Icons.auto_awesome_rounded, text: 'Gemini AI analyses your description'),
-      (icon: Icons.grid_view_rounded, text: 'See condition, severity and next steps'),
-      (icon: Icons.video_call_rounded, text: 'Connect directly with a doctor if needed'),
+      (
+        icon: Icons.mic_rounded,
+        text: 'Tap mic and speak in Telugu, Hindi or English — AI understands all'
+      ),
+      (
+        icon: Icons.auto_awesome_rounded,
+        text: 'Groq Whisper transcribes your voice, Groq AI analyses symptoms'
+      ),
+      (
+        icon: Icons.grid_view_rounded,
+        text: 'See condition, severity and first-aid tips'
+      ),
+      (
+        icon: Icons.video_call_rounded,
+        text: 'Connect directly with a doctor if needed'
+      ),
     ];
 
     return Container(
@@ -993,7 +1148,8 @@ class _HowItWorksCard extends StatelessWidget {
                   ),
                   const SizedBox(width: 12),
                   Expanded(
-                      child: Text(s.text, style: AppTypography.bodyMedium)),
+                      child:
+                          Text(s.text, style: AppTypography.bodyMedium)),
                 ],
               ),
             ),

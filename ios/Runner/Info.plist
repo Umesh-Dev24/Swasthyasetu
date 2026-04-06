@@ -49,6 +49,21 @@
 	</dict>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+	<!-- record: microphone for voice symptom input -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>SwasthyaSetu uses your microphone to record your symptoms in Telugu, Hindi or English for AI analysis.</string>
+	<!-- image_picker: camera + photo library access -->
+	<key>NSCameraUsageDescription</key>
+	<string>SwasthyaSetu needs camera access to photograph your prescriptions for AI-powered extraction.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>SwasthyaSetu needs photo library access to upload prescription images from your gallery.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>SwasthyaSetu needs permission to save photos to your library.</string>
+	<!-- geolocator: location for emergency feature -->
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>SwasthyaSetu uses your location to share it with emergency services and nearby pharmacies.</string>
+	<key>NSLocationAlwaysUsageDescription</key>
+	<string>SwasthyaSetu uses your location to assist in emergency situations.</string>
 	<key>UILaunchStoryboardName</key>
 	<string>LaunchScreen</string>
 	<key>UIMainStoryboardFile</key>

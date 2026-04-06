@@ -1,4 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:go_router/go_router.dart';
+import '../../core/models/medicine_model.dart';
+import '../../core/services/supabase_service.dart';
 import '../../core/theme/app_colors.dart';
 import '../../core/theme/app_typography.dart';
 import '../../core/widgets/app_card.dart';
@@ -8,79 +11,62 @@ import '../../core/widgets/gradient_button.dart';
 import '../../core/widgets/section_header.dart';
 import '../../core/widgets/swasthya_text_field.dart';
 
-// ── Data model ────────────────────────────────────────────────────────────────
-
-class _Medicine {
-  _Medicine({
-    required this.id,
-    required this.name,
-    required this.time,
-    required this.dose,
-    required this.taken,
-  });
-
-  final String id;
-  final String name;
-  final String time;
-  final String dose;
-  bool taken;
-}
-
-// ── Screen ────────────────────────────────────────────────────────────────────
-
 class MedicineTrackerScreen extends StatefulWidget {
   const MedicineTrackerScreen({super.key});
 
   @override
-  State<MedicineTrackerScreen> createState() => _MedicineTrackerScreenState();
+  State<MedicineTrackerScreen> createState() =>
+      _MedicineTrackerScreenState();
 }
 
-class _MedicineTrackerScreenState extends State<MedicineTrackerScreen> {
-  final List<_Medicine> _medicines = [
-    _Medicine(
-        id: 'm1',
-        name: 'Metformin 500mg',
-        time: '8:00 AM',
-        dose: '1 tablet',
-        taken: false),
-    _Medicine(
-        id: 'm2',
-        name: 'Amlodipine 5mg',
-        time: '1:00 PM',
-        dose: '1 tablet',
-        taken: true),
-    _Medicine(
-        id: 'm3',
-        name: 'Vitamin D3 60K',
-        time: '9:00 PM',
-        dose: '1 capsule',
-        taken: false),
-    _Medicine(
-        id: 'm4',
-        name: 'Pantoprazole 40mg',
-        time: '7:30 AM',
-        dose: '1 tablet',
-        taken: true),
-  ];
+class _MedicineTrackerScreenState
+    extends State<MedicineTrackerScreen> {
+  List<MedicineModel> _medicines = [];
+  bool _loading = true;
 
-  // ── Completion stats ───────────────────────────────────────────────────────
-  int get _takenCount => _medicines.where((m) => m.taken).length;
-  int get _totalCount => _medicines.length;
-  double get _progress => _totalCount == 0 ? 0 : _takenCount / _totalCount;
+  @override
+  void initState() {
+    super.initState();
+    _loadMedicines();
+  }
 
-  // ── Toggle taken ───────────────────────────────────────────────────────────
-  void _toggleTaken(String id) {
+  Future<void> _loadMedicines() async {
+    final list = await SupabaseService.instance.fetchMedicines();
+    if (!mounted) return;
     setState(() {
-      final m = _medicines.firstWhere((m) => m.id == id);
-      m.taken = !m.taken;
+      _medicines = list;
+      _loading = false;
     });
+  }
+
+  // ── Stats ──────────────────────────────────────────────────────────────────
+  int get _takenCount =>
+      _medicines.where((m) => m.takenToday).length;
+  int get _totalCount => _medicines.length;
+  double get _progress =>
+      _totalCount == 0 ? 0 : _takenCount / _totalCount;
+
+  // ── Toggle taken (optimistic + Supabase) ──────────────────────────────────
+  Future<void> _toggleTaken(MedicineModel m) async {
+    final newValue = !m.takenToday;
+    // Optimistic update
+    setState(() => m.takenToday = newValue);
+    // Persist to Supabase
+    await SupabaseService.instance
+        .toggleMedicineTaken(m.id, taken: newValue);
+  }
+
+  // ── Delete medicine ────────────────────────────────────────────────────────
+  Future<void> _deleteMedicine(MedicineModel m) async {
+    setState(() => _medicines.remove(m));
+    await SupabaseService.instance.deleteMedicine(m.id);
   }
 
   // ── Add medicine bottom sheet ──────────────────────────────────────────────
   void _showAddSheet() {
     final nameCtrl = TextEditingController();
     final doseCtrl = TextEditingController();
-    final timeCtrl = TextEditingController();
+    final timingCtrl = TextEditingController();
 
     showModalBottomSheet<void>(
       context: context,
@@ -93,13 +79,13 @@ class _MedicineTrackerScreenState extends State<MedicineTrackerScreen> {
           padding: const EdgeInsets.fromLTRB(24, 24, 24, 32),
           decoration: const BoxDecoration(
             color: AppColors.surfaceContainerLowest,
-            borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+            borderRadius:
+                BorderRadius.vertical(top: Radius.circular(28)),
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // Handle
               Center(
                 child: Container(
                   width: 40,
@@ -129,8 +115,8 @@ class _MedicineTrackerScreenState extends State<MedicineTrackerScreen> {
                   const SizedBox(width: 12),
                   Expanded(
                     child: SwasthyaTextField(
-                        controller: timeCtrl,
-                        hint: 'Time (e.g. 8:00 AM)',
+                        controller: timingCtrl,
+                        hint: 'When (e.g. Morning)',
                         textInputAction: TextInputAction.done),
                   ),
                 ],
@@ -138,23 +124,26 @@ class _MedicineTrackerScreenState extends State<MedicineTrackerScreen> {
               const SizedBox(height: 24),
               GradientButton(
                 label: 'Add Medicine',
-                onPressed: () {
-                  if (nameCtrl.text.trim().isNotEmpty) {
-                    setState(() {
-                      _medicines.add(_Medicine(
-                        id: 'm_${DateTime.now().millisecondsSinceEpoch}',
-                        name: nameCtrl.text.trim(),
-                        time: timeCtrl.text.trim().isEmpty
-                            ? 'As needed'
-                            : timeCtrl.text.trim(),
-                        dose: doseCtrl.text.trim().isEmpty
-                            ? '1 dose'
-                            : doseCtrl.text.trim(),
-                        taken: false,
-                      ));
-                    });
+                onPressed: () async {
+                  final name = nameCtrl.text.trim();
+                  if (name.isEmpty) {
+                    Navigator.of(ctx).pop();
+                    return;
                   }
                   Navigator.of(ctx).pop();
+                  final med =
+                      await SupabaseService.instance.addMedicine(
+                    name: name,
+                    dosage: doseCtrl.text.trim().isEmpty
+                        ? '1 dose'
+                        : doseCtrl.text.trim(),
+                    timing: timingCtrl.text.trim().isEmpty
+                        ? 'As needed'
+                        : timingCtrl.text.trim(),
+                  );
+                  if (med != null && mounted) {
+                    setState(() => _medicines.add(med));
+                  }
                 },
               ),
             ],
@@ -167,8 +156,8 @@ class _MedicineTrackerScreenState extends State<MedicineTrackerScreen> {
   // ── Build ──────────────────────────────────────────────────────────────────
   @override
   Widget build(BuildContext context) {
-    final pending = _medicines.where((m) => !m.taken).toList();
-    final taken = _medicines.where((m) => m.taken).toList();
+    final pending = _medicines.where((m) => !m.takenToday).toList();
+    final taken = _medicines.where((m) => m.takenToday).toList();
 
     return Scaffold(
       backgroundColor: AppColors.background,
@@ -176,84 +165,158 @@ class _MedicineTrackerScreenState extends State<MedicineTrackerScreen> {
         title: 'Medicine Tracker',
         leading: IconButton(
           icon: const Icon(Icons.arrow_back_rounded),
-          onPressed: () => Navigator.of(context).maybePop(),
+          onPressed: () => context.pop(),
         ),
       ),
-      body: ListView(
-        padding: const EdgeInsets.all(24),
-        children: [
-          // ── Progress card ─────────────────────────────────────────────────
-          AppCard(
-            padding: const EdgeInsets.all(20),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text("Today's Progress",
-                        style: AppTypography.titleSmall),
-                    Text('$_takenCount / $_totalCount taken',
-                        style: AppTypography.labelMedium
-                            .copyWith(color: AppColors.primary)),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(999),
-                  child: LinearProgressIndicator(
-                    value: _progress,
-                    minHeight: 8,
-                    backgroundColor: AppColors.surfaceContainer,
-                    valueColor: const AlwaysStoppedAnimation(AppColors.primary),
+      body: _loading
+          ? const Center(
+              child:
+                  CircularProgressIndicator(color: AppColors.primary))
+          : RefreshIndicator(
+              color: AppColors.primary,
+              onRefresh: _loadMedicines,
+              child: ListView(
+                padding: const EdgeInsets.all(24),
+                children: [
+                  // ── Progress card ────────────────────────────────────────
+                  AppCard(
+                    padding: const EdgeInsets.all(20),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          mainAxisAlignment:
+                              MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text("Today's Progress",
+                                style: AppTypography.titleSmall),
+                            Text('$_takenCount / $_totalCount taken',
+                                style: AppTypography.labelMedium
+                                    .copyWith(
+                                        color: AppColors.primary)),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(999),
+                          child: LinearProgressIndicator(
+                            value: _progress,
+                            minHeight: 8,
+                            backgroundColor:
+                                AppColors.surfaceContainer,
+                            valueColor:
+                                const AlwaysStoppedAnimation(
+                                    AppColors.primary),
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          _progress == 1.0
+                              ? '🎉 All medicines taken for today!'
+                              : '${_totalCount - _takenCount} medicines remaining',
+                          style: AppTypography.bodySmall,
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  _progress == 1.0
-                      ? 'All medicines taken for today!'
-                      : '${_totalCount - _takenCount} medicines remaining',
-                  style: AppTypography.bodySmall,
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 24),
+                  const SizedBox(height: 24),
 
-          // ── Pending medicines ─────────────────────────────────────────────
-          if (pending.isNotEmpty) ...[
-            SectionHeader(title: 'Pending'),
-            ...pending.map(
-              (m) => Padding(
-                padding: const EdgeInsets.only(bottom: 12),
-                child: _MedicineTile(
-                    medicine: m, onToggle: () => _toggleTaken(m.id)),
+                  // ── Pending ──────────────────────────────────────────────
+                  if (pending.isNotEmpty) ...[
+                    SectionHeader(title: 'Pending'),
+                    ...pending.map(
+                      (m) => Padding(
+                        padding: const EdgeInsets.only(bottom: 12),
+                        child: Dismissible(
+                          key: Key(m.id),
+                          direction: DismissDirection.endToStart,
+                          background: _DeleteBackground(),
+                          onDismissed: (_) => _deleteMedicine(m),
+                          child: _MedicineTile(
+                            medicine: m,
+                            onToggle: () => _toggleTaken(m),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+
+                  // ── Taken ────────────────────────────────────────────────
+                  if (taken.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    SectionHeader(title: 'Taken'),
+                    ...taken.map(
+                      (m) => Padding(
+                        padding: const EdgeInsets.only(bottom: 12),
+                        child: Dismissible(
+                          key: Key(m.id),
+                          direction: DismissDirection.endToStart,
+                          background: _DeleteBackground(),
+                          onDismissed: (_) => _deleteMedicine(m),
+                          child: _MedicineTile(
+                            medicine: m,
+                            onToggle: () => _toggleTaken(m),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+
+                  if (_medicines.isEmpty)
+                    Center(
+                      child: Padding(
+                        padding:
+                            const EdgeInsets.symmetric(vertical: 32),
+                        child: Column(
+                          children: [
+                            const Icon(Icons.medication_rounded,
+                                size: 56, color: AppColors.primary),
+                            const SizedBox(height: 12),
+                            Text('No medicines yet',
+                                style: AppTypography.titleSmall),
+                            const SizedBox(height: 4),
+                            Text('Tap "Add Medicine" to get started',
+                                style: AppTypography.bodySmall),
+                          ],
+                        ),
+                      ),
+                    ),
+
+                  const SizedBox(height: 8),
+                  GradientButton(
+                    label: 'Add Medicine',
+                    icon: Icons.add_rounded,
+                    onPressed: _showAddSheet,
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Swipe left on any medicine to remove it',
+                    style: AppTypography.labelSmall
+                        .copyWith(color: AppColors.secondary),
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 16),
+                ],
               ),
             ),
-          ],
+    );
+  }
+}
 
-          // ── Taken medicines ───────────────────────────────────────────────
-          if (taken.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            SectionHeader(title: 'Taken'),
-            ...taken.map(
-              (m) => Padding(
-                padding: const EdgeInsets.only(bottom: 12),
-                child: _MedicineTile(
-                    medicine: m, onToggle: () => _toggleTaken(m.id)),
-              ),
-            ),
-          ],
+// ── Delete swipe background ────────────────────────────────────────────────────
 
-          const SizedBox(height: 8),
-          GradientButton(
-            label: 'Add Medicine',
-            icon: Icons.add_rounded,
-            onPressed: _showAddSheet,
-          ),
-          const SizedBox(height: 16),
-        ],
+class _DeleteBackground extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      alignment: Alignment.centerRight,
+      padding: const EdgeInsets.only(right: 20),
+      decoration: BoxDecoration(
+        color: AppColors.error.withAlpha(20),
+        borderRadius: BorderRadius.circular(24),
       ),
+      child: const Icon(Icons.delete_rounded,
+          color: AppColors.error, size: 28),
     );
   }
 }
@@ -261,14 +324,16 @@ class _MedicineTrackerScreenState extends State<MedicineTrackerScreen> {
 // ── Medicine tile ──────────────────────────────────────────────────────────────
 
 class _MedicineTile extends StatelessWidget {
-  const _MedicineTile({required this.medicine, required this.onToggle});
-  final _Medicine medicine;
+  const _MedicineTile(
+      {required this.medicine, required this.onToggle});
+  final MedicineModel medicine;
   final VoidCallback onToggle;
 
   @override
   Widget build(BuildContext context) {
     return AppCard(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+      padding: const EdgeInsets.symmetric(
+          horizontal: 16, vertical: 14),
       child: Row(
         children: [
           // Icon
@@ -276,14 +341,16 @@ class _MedicineTile extends StatelessWidget {
             width: 44,
             height: 44,
             decoration: BoxDecoration(
-              color: medicine.taken
+              color: medicine.takenToday
                   ? AppColors.tertiary.withAlpha(20)
                   : AppColors.primary.withAlpha(20),
               borderRadius: BorderRadius.circular(12),
             ),
             child: Icon(
               Icons.medication_rounded,
-              color: medicine.taken ? AppColors.tertiary : AppColors.primary,
+              color: medicine.takenToday
+                  ? AppColors.tertiary
+                  : AppColors.primary,
               size: 24,
             ),
           ),
@@ -295,18 +362,27 @@ class _MedicineTile extends StatelessWidget {
               children: [
                 Text(medicine.name,
                     style: AppTypography.titleSmall.copyWith(
-                      decoration: medicine.taken
+                      decoration: medicine.takenToday
                           ? TextDecoration.lineThrough
                           : null,
-                      color: medicine.taken
+                      color: medicine.takenToday
                           ? AppColors.secondary
                           : AppColors.onSurface,
                     )),
                 const SizedBox(height: 2),
                 Text(
-                  '${medicine.time} · ${medicine.dose}',
+                  '${medicine.timing} · ${medicine.dosage}',
                   style: AppTypography.bodySmall,
                 ),
+                if (medicine.instructions != null &&
+                    medicine.instructions!.isNotEmpty)
+                  Text(
+                    medicine.instructions!,
+                    style: AppTypography.labelSmall.copyWith(
+                        color: AppColors.secondary),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
               ],
             ),
           ),
@@ -316,8 +392,8 @@ class _MedicineTile extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
               ChipTag(
-                label: medicine.taken ? 'Taken' : 'Due',
-                variant: medicine.taken
+                label: medicine.takenToday ? 'Taken' : 'Due',
+                variant: medicine.takenToday
                     ? ChipTagVariant.tertiary
                     : ChipTagVariant.primary,
               ),
@@ -330,15 +406,16 @@ class _MedicineTile extends StatelessWidget {
                   height: 28,
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
-                    color: medicine.taken
+                    color: medicine.takenToday
                         ? AppColors.tertiary
                         : AppColors.surfaceContainer,
-                    border: medicine.taken
+                    border: medicine.takenToday
                         ? null
                         : Border.all(
-                            color: AppColors.outlineVariant, width: 1.5),
+                            color: AppColors.outlineVariant,
+                            width: 1.5),
                   ),
-                  child: medicine.taken
+                  child: medicine.takenToday
                       ? const Icon(Icons.check_rounded,
                           size: 16, color: AppColors.white)
                       : null,

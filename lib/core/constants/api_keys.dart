@@ -1,9 +1,17 @@
-/// API keys and runtime configuration constants.
-abstract final class ApiKeys {
-  /// Google Gemini API key — https://aistudio.google.com/app/apikey
-  static const String gemini = 'AIzaSyDqw3hd8TMf-QuOuvP8RGhqvfcnq1UkHHo';
+import 'package:flutter_dotenv/flutter_dotenv.dart';
 
-  /// Agora App ID — https://console.agora.io
-  /// Token auth must be disabled (or generate tokens from your backend).
-  static const String agoraAppId = '028d491ec2e548618c8a59e8112e7aee';
+/// API keys loaded from .env at runtime.
+/// Never hardcode real values here — this file is safe to commit.
+abstract final class ApiKeys {
+  static String get groq =>
+      dotenv.env['GROQ_API_KEY'] ?? '';
+
+  static String get agoraAppId =>
+      dotenv.env['AGORA_APP_ID'] ?? '';
+
+  static String get supabaseUrl =>
+      dotenv.env['SUPABASE_URL'] ?? '';
+
+  static String get supabaseAnonKey =>
+      dotenv.env['SUPABASE_ANON_KEY'] ?? '';
 }

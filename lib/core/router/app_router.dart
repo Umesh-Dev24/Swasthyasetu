@@ -20,11 +20,12 @@ import '../../features/medicine/medicine_availability_screen.dart';
 import '../../features/health/health_monitoring_screen.dart';
 import '../../features/health/video_consultation_screen.dart';
 import '../../features/health/video_call_screen.dart';
+import '../../features/chat/chat_screen.dart';
 import '../../features/doctor/doctor_model.dart';
 
-/// Named route path constants — use these everywhere instead of raw strings.
+/// Named route path constants.
 abstract final class AppRoutes {
-  // ── Auth flow ──────────────────────────────────────────────────────────────
+  // ── Auth ──────────────────────────────────────────────────────────────────
   static const splash = '/splash';
   static const onboarding1 = '/onboarding/1';
   static const onboarding2 = '/onboarding/2';
@@ -33,13 +34,13 @@ abstract final class AppRoutes {
   static const welcome = '/welcome';
   static const login = '/login';
 
-  // ── Root tabs (use context.go) ─────────────────────────────────────────────
+  // ── Root tabs (context.go) ────────────────────────────────────────────────
   static const home = '/home';
   static const aiChatbot = '/ai/chatbot';
   static const healthRecords = '/records';
   static const profile = '/profile';
 
-  // ── Sub-screens (use context.push) ────────────────────────────────────────
+  // ── Sub-screens (context.push) ────────────────────────────────────────────
   static const emergency = '/emergency';
   static const aiSymptomChecker = '/ai/symptom-checker';
   static const medicineTracker = '/medicine/tracker';
@@ -47,15 +48,11 @@ abstract final class AppRoutes {
   static const healthMonitoring = '/health/monitoring';
   static const videoConsultation = '/consultation/doctors';
   static const videoCall = '/consultation/call';
+  static const chat = '/consultation/chat';
   static const prescriptionUpload = '/records/upload';
 }
 
-/// Central GoRouter configuration for SwasthyaSetu.
-///
-/// Navigation rules:
-/// - Root tab screens (home / chatbot / records / profile) → context.go()
-/// - All other sub-screens → context.push() so back stack is preserved
-/// - Back buttons → context.pop()
+/// Central GoRouter configuration.
 abstract final class AppRouter {
   static final GoRouter router = GoRouter(
     initialLocation: AppRoutes.splash,
@@ -65,7 +62,7 @@ abstract final class AppRouter {
       GoRoute(
         path: AppRoutes.splash,
         name: 'splash',
-        pageBuilder: (context, state) =>
+        pageBuilder: (_, __) =>
             const NoTransitionPage(child: SplashScreen()),
       ),
       GoRoute(
@@ -155,24 +152,39 @@ abstract final class AppRouter {
       GoRoute(
         path: AppRoutes.videoCall,
         name: 'videoCall',
-        builder: (context, state) {
-          // Doctor data passed via GoRouter's extra parameter
+        builder: (_, state) {
           final doctor = state.extra as DoctorModel?;
           return VideoCallScreen(
-            doctor: doctor ?? DoctorModel.dummyList.first,
-          );
+              doctor: doctor ?? DoctorModel.dummyList.first);
         },
       ),
+
+      // ── Chat — accepts {'doctor': DoctorModel, 'appointmentId': String?}
+      GoRoute(
+        path: AppRoutes.chat,
+        name: 'chat',
+        builder: (_, state) {
+          final extra =
+              state.extra as Map<String, dynamic>? ?? {};
+          final doctor =
+              extra['doctor'] as DoctorModel? ??
+              DoctorModel.dummyList.first;
+          final appointmentId =
+              extra['appointmentId'] as String?;
+          return ChatScreen(
+              doctor: doctor, appointmentId: appointmentId);
+        },
+      ),
+
       GoRoute(
         path: AppRoutes.prescriptionUpload,
         name: 'prescriptionUpload',
         builder: (_, __) => const PrescriptionUploadScreen(),
       ),
     ],
-    errorBuilder: (context, state) => Scaffold(
+    errorBuilder: (_, state) => Scaffold(
       body: Center(
-        child: Text('Route not found: ${state.uri}'),
-      ),
+          child: Text('Route not found: ${state.uri}')),
     ),
   );
 }
